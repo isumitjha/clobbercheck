@@ -46,6 +46,7 @@ Replace `<commit-sha>` with the full commit SHA of the release you reviewed, as 
 
 - On `pull_request`, it checks the merge commit GitHub makes for the pull request, which `actions/checkout` checks out, against its first parent: exactly what merging would do to the base branch.
 - On `push`, it checks each new commit, as [push mode](#push-mode) describes. It cannot stop the push, but it fails right away instead of hours later.
+- On `merge_group`, it checks the commits a merge queue built on top of the group's base the same way, before main moves; see [Merge queues](#merge-queues).
 - For other events, set `base` and `head`.
 
 `git blame` needs the history back to the branch point. `fetch-depth: 0` fetches all of it. With a shallow checkout, the action fetches the rest of the checked-out commit's history itself; for a private repository that needs the checkout's credentials, so either keep `fetch-depth: 0` or leave `persist-credentials` at its default.
@@ -70,10 +71,10 @@ on:
 | ----- | ------- | ------- |
 | `base` | see above | Branch or commit to compare with |
 | `head` | see above | The change |
-| `window` | `10` | On push, for a new commit that is not a merge, how many commits before it count as after its branch point |
+| `window` | `10` | On push and merge_group, for a new commit that is not a merge, how many commits before it count as after its branch point, besides the earlier new ones |
 | `allow` | none | Commits (`abc1234`), pull requests (`#123`) or `all` whose deleted lines are allowed, separated by spaces or commas |
 | `max-lines` | `100000` | A change that adds and removes more lines is not checked, and the step fails |
-| `max-commits` | `100` | On push, more new commits are not checked, and the step fails |
+| `max-commits` | `100` | On push and merge_group, more new commits are not checked, and the step fails |
 | `comment` | `false` | On `pull_request`, `true` posts the report as a comment on the pull request, as [below](#pull-request-comment) |
 | `token` | `github.token` | Token for the comment; only used when `comment` is `true` |
 
@@ -86,6 +87,18 @@ on:
 | `commits` | Number of commits those lines came from |
 
 The report is also added to the job summary, and the deletions from each commit appear as an annotation on each file they touch, where the first one happens in the change.
+
+### Merge queues
+
+A merge queue builds the queued pull requests on a temporary branch and runs the required checks there before it moves main. Add `merge_group` to the triggers and make the job a required check, so that a group whose commits delete earlier work is held back instead of landing:
+
+```yaml
+on:
+  pull_request:
+  merge_group:
+  push:
+    branches: [main]
+```
 
 ### Pull request comment
 
@@ -117,7 +130,7 @@ Changing a line that landed after the branch point counts as deleting it: the ba
 `clobbercheck --push BEFORE AFTER` checks each commit on `AFTER`'s first-parent line after `BEFORE` against its first parent:
 
 - A merge commit records where its branch started, so it is checked like a pull request: lines from the base branch's commits after that branch point that the merge drops are flagged. This catches a stale branch merged with the wrong resolution. A branch rebased onto main before the merge starts at the merge's first parent, so for it the window below applies instead.
-- A squash or rebase commit keeps no record of where its pull request branched off. The `window` commits before it (default 10) count as after its branch point, so a commit that deletes lines one of them added is flagged. That is what the merge queue incident looked like. Lines by the commit's own author are left out here, so the commits of a pull request merged with "Rebase and merge", or a follow-up to one's own recent change, are not flagged; a follow-up that edits someone else's line from a very recent commit is.
+- A squash or rebase commit keeps no record of where its pull request branched off. The `window` commits before it (default 10), and every earlier commit of the same push or merge queue group, count as after its branch point, so a commit that deletes lines one of them added is flagged. That is what the merge queue incident looked like. Lines by the commit's own author are left out here, so the commits of a pull request merged with "Rebase and merge", or a follow-up to one's own recent change, are not flagged; a follow-up that edits someone else's line from a very recent commit is.
 
 Without `BEFORE`, or with the 40 zeros GitHub sends for a new branch, only `AFTER` is checked. If `BEFORE` is not an earlier commit of `AFTER`, a force push rewrote the history, and the check stops with exit code 2.
 
@@ -182,7 +195,6 @@ Tests build throwaway repositories with the real `git`, isolated from your git c
 
 ## Roadmap
 
-- Check merge queue groups before they land
 - Ignore paths, such as generated files, listed in a file on the base branch
 
 ## License

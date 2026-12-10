@@ -556,6 +556,26 @@ def test_push_leaves_out_the_authors_own_recent_lines(repo, capfd):
     assert result(capfd, "--push")[0] == 1
 
 
+def queue_group(repo):
+    """Three queued pull requests squashed on top of main, as a merge queue builds a group; the
+    third deletes the first one's lines. Returns the group's base and head."""
+    base = git(repo, "rev-parse", "HEAD")
+    commit(repo, {"app.py": APP + SHOUT}, "feat: add shout (#12)", author="bob")
+    commit(repo, {"n.py": "n = 1\n"}, "feat: add n (#13)", author="carol")
+    head = commit(repo, {"app.py": APP}, "refactor: tidy app (#14)", author="dave")
+    return base, head
+
+
+def test_push_counts_every_earlier_new_commit_as_recent(repo, capfd):
+    base, _ = queue_group(repo)
+    # The first entry is two commits back, outside the window, but in the same group.
+    code, data = result(capfd, "--push", "--window", "1", base, "HEAD")
+    assert code == 1
+    assert clobbers(data)[0]["pull_request"] == 12
+    # Checking the last commit alone, the window decides.
+    assert result(capfd, "--push", "--window", "1", "HEAD~1", "HEAD")[0] == 0
+
+
 def test_push_merge_of_a_stale_branch(repo, capfd):
     landed = [diverge(repo)]
     git(repo, "switch", "-q", "main")
@@ -1024,6 +1044,15 @@ def test_action_on_push(repo, tmp_path):
     clone = shallow_checkout(repo, tmp_path, after)
     events = {"CLOBBERCHECK_BEFORE": before, "GITHUB_SHA": after}
     code, log, output = run_action(clone, tmp_path, "push", **events)
+    assert code == 1, log
+    assert output == "result=clobbered\nlines=2\ncommits=1\n"
+
+
+def test_action_on_merge_group(repo, tmp_path):
+    base, head = queue_group(repo)
+    clone = shallow_checkout(repo, tmp_path, head)
+    events = {"CLOBBERCHECK_GROUP_BASE": base, "GITHUB_SHA": head, "CLOBBERCHECK_WINDOW": "1"}
+    code, log, output = run_action(clone, tmp_path, "merge_group", **events)
     assert code == 1, log
     assert output == "result=clobbered\nlines=2\ncommits=1\n"
 
