@@ -479,6 +479,71 @@ def test_lines_moved_on_main_keep_their_commit(repo, capfd):
     assert sorted(clobber["commit"] for clobber in clobbers(data)) == sorted([first, second])
 
 
+def regenerated_lockfile(repo):
+    """main bumps a dependency in uv.lock and adds shout; the branch merges main, then
+    regenerates uv.lock without the bump and drops shout."""
+    lock = "[[package]]\nname = 'a'\nversion = '1.0'\n"
+    commit(repo, {"uv.lock": lock}, "Lock")
+    git(repo, "switch", "-q", "-c", "pr")
+    commit(repo, {"util.py": "x = 1\n"}, "Add util")
+    git(repo, "switch", "-q", "main")
+    commit(repo, {"uv.lock": lock.replace("1.0", "1.1")}, "fix: bump a (#20)")
+    commit(repo, {"app.py": APP + SHOUT}, "feat: add shout (#12)")
+    git(repo, "switch", "-q", "pr")
+    git(repo, "merge", "-q", "main", "-m", "Merge main")
+    commit(repo, {"uv.lock": lock, "app.py": APP}, "Regenerate the lockfile, drop shout")
+
+
+def pull_requests(data):
+    return sorted(clobber["pull_request"] for clobber in clobbers(data))
+
+
+def test_ignore_file_on_the_base_branch(repo, capfd):
+    commit(repo, {".clobbercheckignore": "# generated\n\n**/*.lock\n"}, "Ignore lockfiles")
+    regenerated_lockfile(repo)
+    code, data = result(capfd, "main", "pr")
+    assert code == 1
+    assert pull_requests(data) == [12]
+
+
+def test_ignore_file_in_the_change_itself_does_not_count(repo, capfd):
+    regenerated_lockfile(repo)
+    commit(repo, {".clobbercheckignore": "**/*.lock\napp.py\n"}, "Ignore everything")
+    code, data = result(capfd, "main", "pr")
+    assert code == 1
+    assert pull_requests(data) == [12, 20]
+
+
+def test_ignore_file_added_earlier_in_the_same_push_does_not_count(repo, capfd):
+    bob = "\n\ndef bob_feature():\n    return 'bob'\n"
+    commit(repo, {"app.py": APP + bob}, "feat: bob (#12)", author="bob")
+    before = git(repo, "rev-parse", "HEAD")
+    # Carol's pull request, rebase-merged: the first commit ignores app.py, the second drops
+    # Bob's lines.
+    commit(repo, {".clobbercheckignore": "app.py\n"}, "Ignore app.py", author="carol")
+    commit(repo, {"app.py": APP}, "Drop bob_feature", author="carol")
+    code, data = result(capfd, "--push", before, "HEAD")
+    assert code == 1
+    assert pull_requests(data) == [12]
+
+
+def test_ignored_paths_do_not_count_toward_max_lines(repo, capfd):
+    vendored = "".join(f"v{n} = {n}\n" for n in range(300))
+    diverge(repo)
+    git(repo, "merge", "-q", "main", "-m", "Merge main")
+    commit(repo, {"app.py": APP, "vendor/lib.py": vendored}, "Vendor lib, drop shout")
+    code, _, err = check(capfd, "--max-lines", "100", "main", "pr")
+    assert code == 2
+    assert "more than --max-lines 100" in err
+    assert result(capfd, "--max-lines", "100", "--ignore", "vendor", "main", "pr")[0] == 1
+
+
+def test_ignore_option(repo, capfd):
+    regenerated_lockfile(repo)
+    assert pull_requests(result(capfd, "--ignore", "uv.lock", "main", "pr")[1]) == [12]
+    assert result(capfd, "--ignore", "uv.lock\napp.py", "main", "pr")[0] == 0
+
+
 def test_binary_file_overwritten(repo, capfd):
     commit(repo, {"logo.png": b"\x89PNG\0old"}, "Add logo")
     git(repo, "switch", "-q", "-c", "pr")
@@ -985,6 +1050,7 @@ def run_action(clone, tmp_path, event, **env):
         "CLOBBERCHECK_WINDOW": "10",
         "CLOBBERCHECK_MAX_LINES": "100000",
         "CLOBBERCHECK_MAX_COMMITS": "100",
+        "CLOBBERCHECK_IGNORE": "",
     }
     done = subprocess.run(
         ["bash", "-eo", "pipefail", "-c", action_script("check")],
@@ -1055,6 +1121,18 @@ def test_action_on_merge_group(repo, tmp_path):
     code, log, output = run_action(clone, tmp_path, "merge_group", **events)
     assert code == 1, log
     assert output == "result=clobbered\nlines=2\ncommits=1\n"
+
+
+def test_action_ignore_input(repo, tmp_path):
+    regenerated_lockfile(repo)
+    git(repo, "switch", "-q", "main")
+    git(repo, "merge", "-q", "--no-ff", "pr", "-m", "Merge pr into main")
+    merge = git(repo, "rev-parse", "HEAD")
+    clone = shallow_checkout(repo, tmp_path, merge)
+    events = {"GITHUB_SHA": merge, "CLOBBERCHECK_IGNORE": "uv.lock\napp.py"}
+    code, log, output = run_action(clone, tmp_path, "pull_request", **events)
+    assert code == 0, log
+    assert output == "result=clean\nlines=0\ncommits=0\n"
 
 
 def test_action_needs_base_and_head_on_other_events(repo, tmp_path):

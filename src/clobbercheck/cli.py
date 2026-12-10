@@ -57,6 +57,7 @@ GIT_ENV_LEFT_OUT = {
     "GIT_ICASE_PATHSPECS",
     "GIT_DIFF_OPTS",
 }
+IGNORE_FILE = ".clobbercheckignore"
 MARKER = "<!-- clobbercheck -->"  # starts the comment, so that later runs find and update it
 API_TIMEOUT = 30
 COMMENT_LIMIT = 60_000  # GitHub takes up to 65,536 characters
@@ -290,8 +291,8 @@ def first_parents(repo: Path, tip: str, fork: str | None) -> list[str]:
     return text(repo, "rev-list", "--first-parent", tip, *([f"^{fork}"] if fork else [])).split()
 
 
-def changed(repo: Path, old: str, new: str) -> list[Entry]:
-    raw = git(repo, "diff", "--raw", "-z", "--no-abbrev", *DIFF, old, new).stdout
+def changed(repo: Path, old: str, new: str, excludes: list[str]) -> list[Entry]:
+    raw = git(repo, "diff", "--raw", "-z", "--no-abbrev", *DIFF, old, new, *excludes).stdout
     # Records are ":oldmode newmode oldblob newblob status", then one path, or two for a rename,
     # each ending with NUL. Names are bytes; fsdecode keeps them exact.
     fields = iter(os.fsdecode(raw).split("\0"))
@@ -305,6 +306,23 @@ def changed(repo: Path, old: str, new: str) -> list[Entry]:
     return entries
 
 
+def ignored(repo: Path, base: str, extra: list[str]) -> list[str]:
+    """Pathspecs that leave out the paths to ignore: those in the ignore file as `base`, the
+    commit before the change, has it, so that a change cannot exempt itself, then `extra`. Blank
+    lines and lines starting with # are skipped."""
+    listing = (
+        os.fsdecode(git(repo, "ls-tree", "-z", base, "--", IGNORE_FILE).stdout) if base else ""
+    )
+    content = ""
+    if listing:
+        mode, _, blob = listing.partition("\t")[0].split()
+        if mode in REGULAR_FILE:
+            content = text(repo, "cat-file", "blob", blob)
+    lines = [line.strip() for value in [content, *extra] for line in value.splitlines()]
+    patterns = [f":(exclude,glob){line}" for line in lines if line and not line.startswith("#")]
+    return ["--", *patterns] if patterns else []
+
+
 def names(repo: Path, old: str, new: str) -> set[str]:
     raw = git(repo, "diff", "--name-only", "-z", "--no-renames", old, new).stdout
     return {name for name in os.fsdecode(raw).split("\0") if name}
@@ -312,7 +330,7 @@ def names(repo: Path, old: str, new: str) -> set[str]:
 
 def patch(repo: Path, old: str, new: str, *paths: str) -> str:
     specs = [f":(literal){path}" for path in dict.fromkeys(paths)]
-    found = git(repo, "diff", "-U0", *DIFF, old, new, *(["--", *specs] if specs else []))
+    found = git(repo, "diff", "-U0", *DIFF, old, new, "--", *specs)
     return found.stdout.decode(errors="replace")
 
 
@@ -494,7 +512,14 @@ def allowances(repo: Path, tip: str, base: str) -> Allowances:
 
 
 def examine(
-    repo: Path, old: str, new: str, fork: str | None, own: str, args: Namespace, author: str = ""
+    repo: Path,
+    old: str,
+    new: str,
+    fork: str | None,
+    own: str,
+    args: Namespace,
+    excludes: list[str],
+    author: str = "",
 ) -> Check:
     """The lines that `new` removes from `old` and that landed on `old`'s side after `fork`,
     grouped by the commit that added them, leaving out commits by `author`. The change's own
@@ -507,18 +532,19 @@ def examine(
     recent = names(repo, fork, old) if fork else None
     entries = [
         entry
-        for entry in changed(repo, old, new)
+        for entry in changed(repo, old, new, excludes)
         if entry.old_mode in REGULAR_FILE and (recent is None or entry.old in recent)
     ]
     if not entries:
         return check
-    stat = text(repo, "diff", "--shortstat", *DIFF, old, new)
+    stat = text(repo, "diff", "--shortstat", *DIFF, old, new, *excludes)
     if (size := sum(map(int, STAT.findall(stat)))) > args.max_lines:
         raise Failure(
             f"{new[:12]} adds and removes {size} lines, more than --max-lines {args.max_lines}"
         )
     # A removed line that the change adds again, anywhere, was moved or reformatted.
-    moved = {key(row) for sign, _, _, row in hunk_lines(patch(repo, old, new)) if sign == "+"}
+    whole = text(repo, "diff", "-U0", *DIFF, old, new, *excludes)
+    moved = {key(row) for sign, _, _, row in hunk_lines(whole) if sign == "+"}
     origins: dict[str, Origin] = {}
     for entry in entries:
         new_path = "" if entry.status == "D" else entry.path
@@ -585,7 +611,7 @@ def pull_request(repo: Path, args: Namespace, shallow: list[str]) -> Check:
         hint = SHALLOW if shallow else "they have no common history"
         raise Failure(f"cannot find where {args.head} branched off {args.base}: {hint}")
     require_history(repo, shallow, fork, (base, head))
-    return examine(repo, merge_base, head, fork, base, args)
+    return examine(repo, merge_base, head, fork, base, args, ignored(repo, base, args.ignore))
 
 
 def push(repo: Path, args: Namespace, shallow: list[str]) -> list[Check]:
@@ -605,6 +631,10 @@ def push(repo: Path, args: Namespace, shallow: list[str]) -> list[Check]:
     if len(rows) > args.max_commits:
         raise Failure(f"{len(rows)} new commits, more than --max-commits {args.max_commits}")
     info = details(repo, [row[0] for row in rows])
+    # Read once, from the commit before the first new one: an earlier commit of the same push
+    # must not exempt a later one.
+    oldest = rows[-1] if rows else []
+    excludes = ignored(repo, start or (oldest[1] if len(oldest) > 1 else ""), args.ignore)
     checks = []
     for sha, *parents in reversed(rows):
         if not parents:
@@ -623,7 +653,7 @@ def push(repo: Path, args: Namespace, shallow: list[str]) -> list[Check]:
         else:
             author = ""
         require_history(repo, shallow, fork, (sha,))
-        check = examine(repo, parents[0], sha, fork, parents[0], args, author)
+        check = examine(repo, parents[0], sha, fork, parents[0], args, excludes, author)
         check.subject = info[sha][2]
         checks.append(check)
     return checks
@@ -948,6 +978,14 @@ def main(argv: list[str] | None = None) -> int:
         default=100,
         metavar="N",
         help="with --push, refuse to check more new commits (default: 100)",
+    )
+    parser.add_argument(
+        "--ignore",
+        action="append",
+        default=[],
+        metavar="GLOB",
+        help=f"leave out paths that match, such as '**/*.lock', besides those in {IGNORE_FILE} "
+        "on the base side; several, one per line, or repeated",
     )
     output = parser.add_mutually_exclusive_group()
     output.add_argument("--json", action="store_true", help="print the result as JSON")
