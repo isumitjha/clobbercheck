@@ -9,19 +9,20 @@ inputs:
     description: >-
       Branch or commit to compare with. Default: on pull_request, the first parent of the merge
       commit GitHub makes for the pull request, which is the current base; on push, the commit
-      before the push.
+      before the push; on merge_group, the base of the queued group.
     required: false
     default: ""
   head:
     description: >-
       The change. Default: on pull_request, the merge commit GitHub makes for the pull request,
-      which actions/checkout checks out; on push, the pushed commit.
+      which actions/checkout checks out; on push, the pushed commit; on merge_group, the group's
+      head.
     required: false
     default: ""
   window:
     description: >-
-      On push, for a new commit that is not a merge, how many commits before it count as after
-      its branch point.
+      On push and merge_group, for a new commit that is not a merge, how many commits before it
+      count as after its branch point, besides the earlier new ones.
     required: false
     default: "10"
   allow:
@@ -35,7 +36,7 @@ inputs:
     required: false
     default: "100000"
   max-commits:
-    description: On push, more new commits are not checked, and the step fails.
+    description: On push and merge_group, more new commits are not checked, and the step fails.
     required: false
     default: "100"
   comment:
@@ -96,6 +97,7 @@ runs:
         CLOBBERCHECK_MAX_LINES: ${{ inputs.max-lines }}
         CLOBBERCHECK_MAX_COMMITS: ${{ inputs.max-commits }}
         CLOBBERCHECK_BEFORE: ${{ github.event.before }}
+        CLOBBERCHECK_GROUP_BASE: ${{ github.event.merge_group.base_sha }}
         CLOBBERCHECK_COMMENT: ${{ inputs.comment }}
         GITHUB_TOKEN: ${{ inputs.comment == 'true' && inputs.token || '' }}
       run: |
@@ -105,6 +107,12 @@ runs:
           push)
             push=(--push)
             base=${CLOBBERCHECK_BASE:-$CLOBBERCHECK_BEFORE}
+            head=${CLOBBERCHECK_HEAD:-$GITHUB_SHA}
+            ;;
+          merge_group)
+            # The queue's commits on top of the group's base, checked before main moves.
+            push=(--push)
+            base=${CLOBBERCHECK_BASE:-$CLOBBERCHECK_GROUP_BASE}
             head=${CLOBBERCHECK_HEAD:-$GITHUB_SHA}
             ;;
           pull_request)
@@ -121,7 +129,7 @@ runs:
             ;;
         esac
         if [[ -z $base || -z $head ]]; then
-          echo "::error title=clobbercheck::set the base and head inputs: they have defaults only on pull_request and push events"
+          echo "::error title=clobbercheck::set the base and head inputs: they have defaults only on pull_request, push and merge_group events"
           exit 2
         fi
         # Blame needs the history back to the branch point: fetch all of the checked-out commit's.

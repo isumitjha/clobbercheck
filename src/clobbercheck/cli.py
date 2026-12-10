@@ -590,6 +590,7 @@ def pull_request(repo: Path, args: Namespace, shallow: list[str]) -> Check:
 
 def push(repo: Path, args: Namespace, shallow: list[str]) -> list[Check]:
     head = commit(repo, args.head)
+    start = ""
     if args.base and not NO_COMMIT.fullmatch(args.base):
         start = resolve(repo, args.base)
         if not start or not is_ancestor(repo, start, head):
@@ -598,9 +599,7 @@ def push(repo: Path, args: Namespace, shallow: list[str]) -> list[Check]:
                 "history, which cannot be checked commit by commit (in a shallow clone, the "
                 "commit may only be missing; fetch more history)"
             )
-        since = [f"^{start}"]
-    else:
-        since = ["--max-count=1"]
+    since = [f"^{start}"] if start else ["--max-count=1"]
     out = text(repo, "rev-list", "--first-parent", "--parents", head, *since)
     rows = [row.split() for row in out.splitlines()]
     if len(rows) > args.max_commits:
@@ -616,6 +615,9 @@ def push(repo: Path, args: Namespace, shallow: list[str]) -> list[Check]:
         # recent change, are not someone else's code.
         fork = branch_point(repo, parents[0], sha) if len(parents) > 1 else None
         guess = window_start(repo, parents[0], args.window)
+        # Every earlier commit of the same push or merge queue group counts as recent too.
+        if start and guess and is_ancestor(repo, start, guess):
+            guess = start
         if fork is None or guess is None or is_ancestor(repo, guess, fork):
             fork, author = guess, info[sha][1]
         else:
@@ -701,7 +703,8 @@ def report(checks: list[Check], args: Namespace, now: float) -> None:
         window = count(args.window, "commit")
         print(
             f"clobbercheck: {count(len(checks), 'new commit')}; each merge is checked against "
-            f"its branch's branch point, every other commit against the {window} before it"
+            f"its branch's branch point, every other commit against the {window} before it "
+            "and the earlier new ones"
         )
     for check in checks:
         print(display(("" if args.push else "clobbercheck: ") + heading(check, args)))

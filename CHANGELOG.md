@@ -7,6 +7,8 @@ Notable changes to this project. The format follows [Keep a Changelog](https://k
 ### Added
 
 - `comment: true` (`--comment`) posts the report as a comment on the pull request and updates it on later runs; a clean run only replaces an earlier report. Failing to comment, as on pull requests from forks, is a warning.
+- On `merge_group` events, the action checks the commits a merge queue built on top of the group's base, before they land on main.
+- In push mode, every earlier commit of the same push or group counts as recent, besides the `--window` commits before each one.
 
 ## [0.1.0]
 
