@@ -4,6 +4,8 @@ Notable changes to this project. The format follows [Keep a Changelog](https://k
 
 ## [Unreleased]
 
+## [0.2.0]
+
 ### Added
 
 - `comment: true` (`--comment`) posts the report as a comment on the pull request and updates it on later runs; a clean run only replaces an earlier report. Failing to comment, as on pull requests from forks, is a warning.
