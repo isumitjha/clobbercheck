@@ -31,6 +31,12 @@ inputs:
       separated by spaces or commas.
     required: false
     default: ""
+  ignore:
+    description: >-
+      Glob patterns of paths to leave out, one per line, such as `**/*.lock`, besides those in
+      `.clobbercheckignore` on the base side.
+    required: false
+    default: ""
   max-lines:
     description: A change that adds and removes more lines is not checked, and the step fails.
     required: false
@@ -96,6 +102,7 @@ runs:
         CLOBBERCHECK_ALLOW: ${{ inputs.allow }}
         CLOBBERCHECK_MAX_LINES: ${{ inputs.max-lines }}
         CLOBBERCHECK_MAX_COMMITS: ${{ inputs.max-commits }}
+        CLOBBERCHECK_IGNORE: ${{ inputs.ignore }}
         CLOBBERCHECK_BEFORE: ${{ github.event.before }}
         CLOBBERCHECK_GROUP_BASE: ${{ github.event.merge_group.base_sha }}
         CLOBBERCHECK_COMMENT: ${{ inputs.comment }}
@@ -142,4 +149,4 @@ runs:
         fi
         exec "$CLOBBERCHECK_PYTHON" -I "$GITHUB_ACTION_PATH/src/clobbercheck/cli.py" --github "${push[@]}" "${comment[@]}" \
           --window="$CLOBBERCHECK_WINDOW" --max-lines="$CLOBBERCHECK_MAX_LINES" \
-          --max-commits="$CLOBBERCHECK_MAX_COMMITS" -- "$base" "$head"
+          --max-commits="$CLOBBERCHECK_MAX_COMMITS" --ignore="$CLOBBERCHECK_IGNORE" -- "$base" "$head"

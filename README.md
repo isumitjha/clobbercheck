@@ -73,6 +73,7 @@ on:
 | `head` | see above | The change |
 | `window` | `10` | On push and merge_group, for a new commit that is not a merge, how many commits before it count as after its branch point, besides the earlier new ones |
 | `allow` | none | Commits (`abc1234`), pull requests (`#123`) or `all` whose deleted lines are allowed, separated by spaces or commas |
+| `ignore` | none | Glob patterns of paths to leave out, one per line, besides those in [`.clobbercheckignore`](#leaving-out-generated-files) |
 | `max-lines` | `100000` | A change that adds and removes more lines is not checked, and the step fails |
 | `max-commits` | `100` | On push and merge_group, more new commits are not checked, and the step fails |
 | `comment` | `false` | On `pull_request`, `true` posts the report as a comment on the pull request, as [below](#pull-request-comment) |
@@ -144,6 +145,21 @@ A deletion is allowed, still listed but not failing the check, when:
 
 The change's own commits are those of the head that the base does not have.
 
+### Leaving out generated files
+
+Paths listed in `.clobbercheckignore` at the top of the repository are not checked. Each line is a glob pattern relative to the top, as git matches pathspecs: `*` stays within a folder and `**/` matches any number of folders. A plain folder name such as `vendor` covers everything in it; a pattern with wildcards needs `/**` at the end for that. Blank lines and lines starting with `#` are skipped.
+
+```gitignore
+# regenerated after every merge
+**/*.lock
+**/__snapshots__/**
+vendor
+```
+
+The file is read from the base side, never from the change itself: from the base branch for a pull request, and in push mode and on `merge_group` from the commit before the first new one. So neither a pull request nor an earlier commit of the same push or group can exempt deletions by editing it. Left-out paths do not count toward `max-lines` either. `--ignore` and the action's `ignore` input add patterns for one run.
+
+A lockfile is worth keeping in the check where you can: a pull request that regenerates it after merging main can quietly undo a dependency update, such as a security fix, merged in the meantime.
+
 ### Exit codes
 
 | Exit code | Meaning |
@@ -159,7 +175,7 @@ The action's step fails for anything but 0.
 - After a rebase, git keeps no record of where a branch started, so lines dropped while resolving conflicts look like the change's own edits. Push mode still sees the squash or rebase commit once it lands, within `window`.
 - It looks at lines a change removes. A change that only brings back lines another commit deleted is not flagged, unless it also removes lines that commit added.
 - Moved lines are matched by their text, anywhere in the change. A deleted line that the change happens to add elsewhere, such as `return None`, is not counted.
-- Generated files such as lockfiles count like any other file. A pull request that regenerates a lockfile after merging main can delete the lines of a dependency update merged in the meantime, which is worth a look, but it can also be noise.
+- Generated files count like any other file unless they are [left out](#leaving-out-generated-files).
 - In push mode, `window` is a guess at how far back a squash commit's pull request branched off.
 - The change's own commit messages can allow its deletions. A maintainer sees them in review, and allowed deletions are still listed and annotated, but the check cannot stop a change that sets out to fool it.
 
@@ -192,10 +208,6 @@ uv run pytest
 ```
 
 Tests build throwaway repositories with the real `git`, isolated from your git config, and run the action's script against shallow clones of them, so they run offline. See [CONTRIBUTING.md](CONTRIBUTING.md) and [CHANGELOG.md](CHANGELOG.md).
-
-## Roadmap
-
-- Ignore paths, such as generated files, listed in a file on the base branch
 
 ## License
 
