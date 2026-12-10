@@ -74,6 +74,8 @@ on:
 | `allow` | none | Commits (`abc1234`), pull requests (`#123`) or `all` whose deleted lines are allowed, separated by spaces or commas |
 | `max-lines` | `100000` | A change that adds and removes more lines is not checked, and the step fails |
 | `max-commits` | `100` | On push, more new commits are not checked, and the step fails |
+| `comment` | `false` | On `pull_request`, `true` posts the report as a comment on the pull request, as [below](#pull-request-comment) |
+| `token` | `github.token` | Token for the comment; only used when `comment` is `true` |
 
 ### Outputs
 
@@ -84,6 +86,22 @@ on:
 | `commits` | Number of commits those lines came from |
 
 The report is also added to the job summary, and the deletions from each commit appear as an annotation on each file they touch, where the first one happens in the change.
+
+### Pull request comment
+
+With `comment: true`, a run that finds deletions also posts the report as a comment on the pull request, where reviewers see it. Later runs update that comment instead of adding another, and a clean run replaces an earlier report but posts nothing new. The job needs permission to comment:
+
+```yaml
+permissions:
+  contents: read
+  pull-requests: write
+...
+      - uses: isumitjha/clobbercheck@<commit-sha> # v0.1.0
+        with:
+          comment: true
+```
+
+On `pull_request`, a pull request from a fork gets a read-only token, so no comment can be posted there. That, and any other failure to comment, is a warning; the check's result stays the same. The comment is found again by a marker at its start, and only among comments posted by an app such as GitHub Actions, so a comment that copies the marker is left alone.
 
 ## How it works
 
@@ -134,7 +152,8 @@ The action's step fails for anything but 0.
 
 ## Security
 
-- `clobbercheck` only reads the repository: it runs git's read commands and never runs code from the repository. It needs `contents: read` and no secrets. The action's only network access is the fetch of a shallow clone's history.
+- `clobbercheck` only reads the repository: it runs git's read commands and never runs code from the repository. It needs `contents: read` and no secrets. The action's only network access is the fetch of a shallow clone's history and, with `comment: true`, the GitHub API.
+- The token reaches the script only when `comment` is `true`, is sent only to `GITHUB_API_URL` and not on through a redirect, and is never printed. Comments escape file names and subjects like the job summary, so they cannot add links, mentions or HTML.
 - Inputs reach the action's script only through environment variables. `BASE` and `HEAD` are passed after `--` and resolved with `--end-of-options`, so a ref such as `--output=x` cannot be read as an option.
 - git is run only from absolute `PATH` entries, with a timeout, without external diff or textconv programs, and without the environment variables and settings that would change how it reads paths, shapes diffs or dates lines.
 - File names and commit subjects are printed with control characters escaped, and escaped again inside GitHub annotations and Markdown. In the action, the report is printed with workflow commands stopped, so a subject such as `::error::…` or `##[add-mask]…` cannot add annotations, masks or other commands.
@@ -149,7 +168,7 @@ clobbercheck origin/main feature     # another branch
 clobbercheck --push HEAD~5           # the last 5 commits of the current branch, as push mode
 ```
 
-`--json` prints the result as JSON and `--markdown` as Markdown. `clobbercheck --help` lists the other options.
+`--json` prints the result as JSON and `--markdown` as Markdown. `--comment` posts the report on the pull request in a `pull_request` workflow, using `GITHUB_TOKEN`. `clobbercheck --help` lists the other options.
 
 ## Development
 
@@ -163,7 +182,6 @@ Tests build throwaway repositories with the real `git`, isolated from your git c
 
 ## Roadmap
 
-- Post the report as a pull request comment
 - Check merge queue groups before they land
 - Ignore paths, such as generated files, listed in a file on the base branch
 

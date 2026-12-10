@@ -1,3 +1,5 @@
+import email.message
+import io
 import itertools
 import json
 import os
@@ -6,12 +8,14 @@ import subprocess
 import sys
 import textwrap
 import time
+import urllib.error
 from importlib.metadata import version
 from pathlib import Path
 
 import pytest
 
-from clobbercheck.cli import hunk_lines, main, spans
+from clobbercheck import cli
+from clobbercheck.cli import MARKER, hunk_lines, main, spans
 
 ROOT = Path(__file__).parent.parent
 DAY = 86400
@@ -69,7 +73,7 @@ def repo(tmp_path, monkeypatch):
     config.write_text("[user]\n\tname = Alice\n\temail = alice@example.com\n")
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
-    for name in ("GITHUB_OUTPUT", "GITHUB_STEP_SUMMARY", "CLOBBERCHECK_ALLOW"):
+    for name in ("GITHUB_OUTPUT", "GITHUB_STEP_SUMMARY", "CLOBBERCHECK_ALLOW", "GITHUB_TOKEN"):
         monkeypatch.delenv(name, raising=False)
     path = tmp_path / "repo"
     git(tmp_path, "init", "-q", "-b", "main", str(path))
@@ -808,6 +812,110 @@ def commands(out):
     return found
 
 
+class FakeGitHub:
+    """Stands in for the GitHub API: records requests and serves the pull request's comments."""
+
+    def __init__(self, comments=(), fail=None):
+        self.comments, self.fail, self.requests = list(comments), fail, []
+
+    def __call__(self, request, timeout):
+        assert timeout == cli.API_TIMEOUT
+        body = json.loads(request.data) if request.data else None
+        self.requests.append((request.get_method(), request.full_url, body))
+        assert request.unredirected_hdrs["Authorization"] == "Bearer secret-token"
+        assert "Authorization" not in request.headers
+        if self.fail:
+            raise self.fail
+        return io.BytesIO(
+            json.dumps(self.comments if request.get_method() == "GET" else {}).encode()
+        )
+
+
+@pytest.fixture
+def github_api(repo, tmp_path, monkeypatch):
+    event = tmp_path / "event.json"
+    event.write_text(json.dumps({"pull_request": {"number": 7}}))
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(event))
+    monkeypatch.setenv("GITHUB_REPOSITORY", "example/app")
+    monkeypatch.setenv("GITHUB_API_URL", "https://api.example.com")
+    monkeypatch.setenv("GITHUB_TOKEN", "secret-token")
+
+    def serve(**kwargs):
+        fake = FakeGitHub(**kwargs)
+        monkeypatch.setattr(cli.urllib.request, "urlopen", fake)
+        return fake
+
+    return serve
+
+
+def clobbered(repo):
+    diverge(repo)
+    git(repo, "merge", "-q", "main", "-m", "Merge main")
+    commit(repo, {"app.py": APP}, "Tidy app")
+
+
+COMMENTS = "https://api.example.com/repos/example/app/issues/7/comments"
+
+
+def test_comment_posts_the_report(repo, capfd, github_api):
+    clobbered(repo)
+    fake = github_api()
+    code, _, err = check(capfd, "--comment", "main", "pr")
+    assert code == 1
+    assert not err
+    [listing, post] = fake.requests
+    assert listing == ("GET", f"{COMMENTS}?per_page=100&page=1", None)
+    assert post[:2] == ("POST", COMMENTS)
+    assert post[2]["body"].startswith(f"{MARKER}\n## clobbercheck\n")
+    assert "| 2 lines |" in post[2]["body"]
+
+
+def test_comment_updates_the_earlier_one(repo, capfd, github_api):
+    clobbered(repo)
+    spoofed = {"id": 1, "body": MARKER, "user": {"type": "User"}}
+    earlier = {"id": 2, "body": MARKER + "\nold", "user": {"type": "Bot"}}
+    fake = github_api(comments=[spoofed, earlier])
+    assert check(capfd, "--comment", "main", "pr")[0] == 1
+    method, url, body = fake.requests[-1]
+    assert (method, url) == ("PATCH", "https://api.example.com/repos/example/app/issues/comments/2")
+    assert "| 2 lines |" in body["body"]
+
+
+def test_clean_result_only_replaces_an_earlier_comment(repo, capfd, github_api):
+    diverge(repo)
+    fake = github_api()
+    assert check(capfd, "--comment", "main", "pr")[0] == 0
+    assert [method for method, _, _ in fake.requests] == ["GET"]
+    fake = github_api(comments=[{"id": 2, "body": MARKER, "user": {"type": "Bot"}}])
+    assert check(capfd, "--comment", "main", "pr")[0] == 0
+    method, _, body = fake.requests[-1]
+    assert method == "PATCH"
+    assert "Deletes nothing that landed after the branch point" in body["body"]
+
+
+def test_comment_failure_is_a_warning(repo, capfd, github_api):
+    clobbered(repo)
+    forbidden = urllib.error.HTTPError(COMMENTS, 403, "Forbidden", email.message.Message(), None)
+    github_api(fail=forbidden)
+    code, out, err = check(capfd, "--comment", "main", "pr")
+    assert code == 1
+    assert "clobbercheck: could not post the comment: HTTP 403 Forbidden" in err
+    code, out, _ = check(capfd, "--github", "--comment", "main", "pr")
+    assert code == 1
+    assert "::warning title=clobbercheck::could not post the comment: HTTP 403 Forbidden" in out
+    assert "secret-token" not in out + err
+
+
+def test_comment_outside_a_pull_request(repo, capfd, github_api, monkeypatch):
+    clobbered(repo)
+    fake = github_api()
+    monkeypatch.delenv("GITHUB_EVENT_PATH")
+    code, _, err = check(capfd, "--comment", "main", "pr")
+    assert code == 1
+    assert "no comment posted: this is not a pull request event" in err
+    assert fake.requests == []
+
+
 def test_version(capsys):
     with pytest.raises(SystemExit) as exc:
         main(["--version"])
@@ -899,6 +1007,14 @@ def test_action_on_pull_request(repo, tmp_path):
     )
     assert code == 0, log
     assert output == "result=clean\nlines=0\ncommits=0\n"
+    # Without an event file there is no pull request to comment on: a warning, nothing sent.
+    code, log, _ = run_action(
+        clone, tmp_path, "pull_request", GITHUB_SHA=merge, CLOBBERCHECK_COMMENT="true"
+    )
+    assert code == 1, log
+    assert (
+        "::warning title=clobbercheck::no comment posted: this is not a pull request event" in log
+    )
 
 
 def test_action_on_push(repo, tmp_path):
