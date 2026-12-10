@@ -16,6 +16,8 @@ import subprocess
 import sys
 import time
 import traceback
+import urllib.error
+import urllib.request
 from argparse import Namespace
 from collections.abc import Generator, Iterable, Iterator
 from dataclasses import dataclass, field
@@ -55,6 +57,9 @@ GIT_ENV_LEFT_OUT = {
     "GIT_ICASE_PATHSPECS",
     "GIT_DIFF_OPTS",
 }
+MARKER = "<!-- clobbercheck -->"  # starts the comment, so that later runs find and update it
+API_TIMEOUT = 30
+COMMENT_LIMIT = 60_000  # GitHub takes up to 65,536 characters
 SHALLOW = (
     "the clone is shallow and its history does not reach back to the branch point; fetch the "
     "rest (git fetch --unshallow, or fetch-depth: 0 on actions/checkout)"
@@ -800,6 +805,62 @@ def github(checks: list[Check], args: Namespace, now: float) -> None:
             file.write(as_markdown(checks, args, now))
 
 
+def api(method: str, url: str, token: str, body: dict[str, str] | None = None) -> object:
+    data = json.dumps(body).encode() if body is not None else None
+    request = urllib.request.Request(url, data=data, method=method)
+    request.add_header("Accept", "application/vnd.github+json")
+    request.add_header("Content-Type", "application/json")
+    # Not sent on if GitHub redirects to another host.
+    request.add_unredirected_header("Authorization", f"Bearer {token}")
+    with urllib.request.urlopen(request, timeout=API_TIMEOUT) as response:
+        return json.loads(response.read() or b"null")
+
+
+def comment(checks: list[Check], args: Namespace, now: float) -> str:
+    """Post the report on the pull request, or update the comment an earlier run posted; a clean
+    result only replaces an earlier report. Returns what went wrong, if anything."""
+    token, repository = os.environ.get("GITHUB_TOKEN", ""), os.environ.get("GITHUB_REPOSITORY", "")
+    try:
+        event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
+        number = int(event["pull_request"]["number"])
+    except (KeyError, OSError, TypeError, ValueError):
+        return "no comment posted: this is not a pull request event"
+    if not token or not repository:
+        return "no comment posted: GITHUB_TOKEN or GITHUB_REPOSITORY is not set"
+    root = f"{os.environ.get('GITHUB_API_URL', 'https://api.github.com').rstrip('/')}/repos/{repository}"
+    body = f"{MARKER}\n{as_markdown(checks, args, now)}"
+    if len(body) > COMMENT_LIMIT:
+        body = body[:COMMENT_LIMIT] + "\n\nThe rest of the report is in the job summary.\n"
+    lines, files, _ = totals(checks)
+    try:
+        earlier = None
+        for page in range(1, 11):
+            found = api("GET", f"{root}/issues/{number}/comments?per_page=100&page={page}", token)
+            if not isinstance(found, list):
+                raise TypeError("unexpected response from GitHub")
+            # Only one posted by an app such as GitHub Actions: anybody can write the marker.
+            earlier = next(
+                (
+                    int(item["id"])
+                    for item in found
+                    if str(item.get("body", "")).startswith(MARKER)
+                    and item.get("user", {}).get("type") == "Bot"
+                ),
+                None,
+            )
+            if earlier is not None or len(found) < 100:
+                break
+        if earlier is not None:
+            api("PATCH", f"{root}/issues/comments/{earlier}", token, {"body": body})
+        elif lines or files:
+            api("POST", f"{root}/issues/{number}/comments", token, {"body": body})
+    except urllib.error.HTTPError as exc:
+        return f"could not post the comment: HTTP {exc.code} {exc.reason}"
+    except (urllib.error.URLError, OSError, ValueError, KeyError, TypeError) as exc:
+        return f"could not post the comment: {exc}"
+    return ""
+
+
 def positive(text: str) -> int:
     try:
         number = int(text)
@@ -832,6 +893,11 @@ def run(args: Namespace) -> int:
             print(as_markdown(checks, args, now), end="")
         else:
             report(checks, args, now)
+    if args.comment and (problem := comment(checks, args, now)):
+        if args.github:
+            annotate("warning", problem)
+        else:
+            print(f"clobbercheck: {display(problem)}", file=sys.stderr)
     lines, files, _ = totals(checks)
     return 1 if lines or files else 0
 
@@ -887,6 +953,12 @@ def main(argv: list[str] | None = None) -> int:
         "--github",
         action="store_true",
         help="add GitHub annotations, step outputs and a job summary",
+    )
+    parser.add_argument(
+        "--comment",
+        action="store_true",
+        help="in a pull_request workflow, post the report as a comment on the pull request, or "
+        "update the one posted before; needs GITHUB_TOKEN with pull-requests: write",
     )
     parser.add_argument("--version", action="version", version=package_version())
     args = parser.parse_args(argv)

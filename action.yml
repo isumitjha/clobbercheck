@@ -38,6 +38,16 @@ inputs:
     description: On push, more new commits are not checked, and the step fails.
     required: false
     default: "100"
+  comment:
+    description: >-
+      On pull_request, `true` posts the report as a comment on the pull request, or updates the
+      one posted before. Needs `pull-requests: write`.
+    required: false
+    default: "false"
+  token:
+    description: Token for the comment; only used when `comment` is `true`.
+    required: false
+    default: ${{ github.token }}
 
 outputs:
   result:
@@ -86,8 +96,11 @@ runs:
         CLOBBERCHECK_MAX_LINES: ${{ inputs.max-lines }}
         CLOBBERCHECK_MAX_COMMITS: ${{ inputs.max-commits }}
         CLOBBERCHECK_BEFORE: ${{ github.event.before }}
+        CLOBBERCHECK_COMMENT: ${{ inputs.comment }}
+        GITHUB_TOKEN: ${{ inputs.comment == 'true' && inputs.token || '' }}
       run: |
         push=()
+        comment=()
         case $GITHUB_EVENT_NAME in
           push)
             push=(--push)
@@ -98,6 +111,9 @@ runs:
             # GITHUB_SHA is the pull request merged into the current base, its first parent.
             base=${CLOBBERCHECK_BASE:-$GITHUB_SHA^1}
             head=${CLOBBERCHECK_HEAD:-$GITHUB_SHA}
+            if [[ $CLOBBERCHECK_COMMENT == true ]]; then
+              comment=(--comment)
+            fi
             ;;
           *)
             base=$CLOBBERCHECK_BASE
@@ -116,6 +132,6 @@ runs:
             exit 2
           fi
         fi
-        exec "$CLOBBERCHECK_PYTHON" -I "$GITHUB_ACTION_PATH/src/clobbercheck/cli.py" --github "${push[@]}" \
+        exec "$CLOBBERCHECK_PYTHON" -I "$GITHUB_ACTION_PATH/src/clobbercheck/cli.py" --github "${push[@]}" "${comment[@]}" \
           --window="$CLOBBERCHECK_WINDOW" --max-lines="$CLOBBERCHECK_MAX_LINES" \
           --max-commits="$CLOBBERCHECK_MAX_COMMITS" -- "$base" "$head"
