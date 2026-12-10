@@ -1,0 +1,121 @@
+name: clobbercheck
+description: Flag pull requests and pushes that delete code which landed on the base branch after they branched off it
+branding:
+  icon: git-merge
+  color: orange
+
+inputs:
+  base:
+    description: >-
+      Branch or commit to compare with. Default: on pull_request, the first parent of the merge
+      commit GitHub makes for the pull request, which is the current base; on push, the commit
+      before the push.
+    required: false
+    default: ""
+  head:
+    description: >-
+      The change. Default: on pull_request, the merge commit GitHub makes for the pull request,
+      which actions/checkout checks out; on push, the pushed commit.
+    required: false
+    default: ""
+  window:
+    description: >-
+      On push, for a new commit that is not a merge, how many commits before it count as after
+      its branch point.
+    required: false
+    default: "10"
+  allow:
+    description: >-
+      Commits (`abc1234`), pull requests (`#123`) or `all` whose deleted lines are allowed,
+      separated by spaces or commas.
+    required: false
+    default: ""
+  max-lines:
+    description: A change that adds and removes more lines is not checked, and the step fails.
+    required: false
+    default: "100000"
+  max-commits:
+    description: On push, more new commits are not checked, and the step fails.
+    required: false
+    default: "100"
+
+outputs:
+  result:
+    description: clean or clobbered
+    value: ${{ steps.check.outputs.result }}
+  lines:
+    description: Number of deleted lines that landed after the branch point, leaving out allowed ones
+    value: ${{ steps.check.outputs.lines }}
+  commits:
+    description: Number of commits those lines came from
+    value: ${{ steps.check.outputs.commits }}
+
+runs:
+  using: composite
+  steps:
+    - id: python
+      shell: bash
+      run: |
+        # clobbercheck needs Python 3.13 or later: from PATH, or from the runner's tool cache, which
+        # has it on GitHub-hosted runners. It only runs the script with it, and changes nothing in
+        # the job's environment.
+        candidates=()
+        for name in python3 python3.15 python3.14 python3.13; do
+          if found=$(command -v "$name"); then
+            candidates+=("$found")
+          fi
+        done
+        candidates+=("${RUNNER_TOOL_CACHE:-}"/Python/3.*/*/bin/python3)
+        for found in "${candidates[@]}"; do
+          if [[ $found == /* && -x $found ]] && "$found" -I -c 'import sys; sys.exit(sys.version_info < (3, 13))'; then
+            echo "path=$found" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+        done
+        echo "::error title=clobbercheck::found no Python 3.13 or later on PATH or in the runner's tool cache"
+        exit 1
+    - id: check
+      shell: bash
+      # Inputs reach the script only as environment variables, never as text in it.
+      env:
+        CLOBBERCHECK_PYTHON: ${{ steps.python.outputs.path }}
+        CLOBBERCHECK_BASE: ${{ inputs.base }}
+        CLOBBERCHECK_HEAD: ${{ inputs.head }}
+        CLOBBERCHECK_WINDOW: ${{ inputs.window }}
+        CLOBBERCHECK_ALLOW: ${{ inputs.allow }}
+        CLOBBERCHECK_MAX_LINES: ${{ inputs.max-lines }}
+        CLOBBERCHECK_MAX_COMMITS: ${{ inputs.max-commits }}
+        CLOBBERCHECK_BEFORE: ${{ github.event.before }}
+      run: |
+        push=()
+        case $GITHUB_EVENT_NAME in
+          push)
+            push=(--push)
+            base=${CLOBBERCHECK_BASE:-$CLOBBERCHECK_BEFORE}
+            head=${CLOBBERCHECK_HEAD:-$GITHUB_SHA}
+            ;;
+          pull_request)
+            # GITHUB_SHA is the pull request merged into the current base, its first parent.
+            base=${CLOBBERCHECK_BASE:-$GITHUB_SHA^1}
+            head=${CLOBBERCHECK_HEAD:-$GITHUB_SHA}
+            ;;
+          *)
+            base=$CLOBBERCHECK_BASE
+            head=$CLOBBERCHECK_HEAD
+            ;;
+        esac
+        if [[ -z $base || -z $head ]]; then
+          echo "::error title=clobbercheck::set the base and head inputs: they have defaults only on pull_request and push events"
+          exit 2
+        fi
+        # Blame needs the history back to the branch point: fetch all of the checked-out commit's.
+        if [[ $(git rev-parse --is-shallow-repository) == true ]]; then
+          echo "The clone is shallow: fetching the rest of the history of $(git rev-parse HEAD)"
+          if ! git fetch --quiet --no-tags --unshallow origin "$(git rev-parse HEAD)"; then
+            echo "::error title=clobbercheck::could not fetch the history; set fetch-depth: 0 on actions/checkout"
+            exit 2
+          fi
+        fi
+        exec "$CLOBBERCHECK_PYTHON" -I "$GITHUB_ACTION_PATH/src/clobbercheck/cli.py" --github "${push[@]}" \
+          --window="$CLOBBERCHECK_WINDOW" --max-lines="$CLOBBERCHECK_MAX_LINES" \
+          --max-commits="$CLOBBERCHECK_MAX_COMMITS" -- "$base" "$head"
